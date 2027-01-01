@@ -1,0 +1,31 @@
+name: Build APK
+on:
+  push:
+    paths: [.github/workflows/build.yml, patch.py]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: devwithzachary/MineServe
+          ref: 80e91934b989e4c124cf1d44ba5128d0f6faa171
+          path: app-src
+      - run: cd app-src && python3 ../patch.py
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - run: cd app-src && ./gradlew :app:assembleDebug --no-daemon
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$(find app-src/app/build/outputs/apk -name '*.apk' | head -1)" APEX-SERVER.apk
+          gh release create "build-${{ github.run_number }}" APEX-SERVER.apk --title "APEX SERVER ${{ github.run_number }}" --notes "Modified MineServe (GPL-3.0): upstream 80e9193 plus patch.py"
