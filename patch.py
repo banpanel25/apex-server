@@ -117,3 +117,176 @@ sub(A+'ui/screens/detail/PerformanceTab.kt','''                            Text(
                         }
                     }
 ''')
+
+# Claude connection: an MCP endpoint on the web panel (POST /mcp/<key>)
+open(A+'admin/web/ClaudeLink.kt','w').write(r'''package com.devwithzachary.mineserve.admin.web
+
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import org.json.JSONArray
+import org.json.JSONObject
+
+object ClaudeLink {
+    // Secret part of the link. Changing the panel password revokes it.
+    fun key(password: String): String? {
+        if (password.length < 12) return null
+        return MessageDigest.getInstance("SHA-256").digest("claude:$password".toByteArray())
+            .take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    // Accounts and sessions stay off limits, so a leaked link cannot create a lasting login.
+    fun allowed(method: String, path: String): Boolean {
+        val route = path.substringBefore('?')
+        return method in setOf("GET", "POST", "DELETE") &&
+            route.startsWith("/api/") &&
+            path.none { it.isWhitespace() || it.isISOControl() } &&
+            "//" !in route && ".." !in route && "%" !in route &&
+            route.removePrefix("/api/").substringBefore('/') !in setOf("users", "sessions", "login", "logout", "me")
+    }
+
+    private const val HELP = "Control the APEX SERVER Android app. Ask the person before anything that deletes, " +
+        "restores, resets, bans or overwrites. Take a backup before editing files. Routes ({id} comes from GET /api/servers):\n" +
+        "GET /api/servers, GET /api/servers/{id}, GET /api/system\n" +
+        "POST /api/servers/{id}/start | stop | restart | delete\n" +
+        "GET /api/servers/{id}/console?limit=200, POST same {\"command\":\"say hi\"}\n" +
+        "GET /api/servers/{id}/settings, POST same {\"server\":{},\"properties\":{}}\n" +
+        "GET /api/servers/{id}/players, POST /api/servers/{id}/players/whitelist|ops|ban|ban-ip|kick {\"action\":\"add\",\"name\":\"\"}\n" +
+        "GET /api/servers/{id}/files?path=, GET .../files/read?path=, POST .../files/write {path,content}, " +
+        "create|mkdir {path,name,content}, delete|duplicate|unzip {path}, rename {path,newName}\n" +
+        "GET /api/servers/{id}/plugins, GET .../plugins/search?q=, POST .../plugins/install {projectId}, toggle|delete {fileName}\n" +
+        "GET /api/servers/{id}/backups, POST .../backups/create {isWorldOnly}, restore|delete {fileName}\n" +
+        "GET /api/servers/{id}/performance | world | network | automation | discord"
+
+    // Returns null for notifications, which get no reply.
+    fun handle(body: String, call: (String, String, String) -> String): String? {
+        val request = runCatching { JSONObject(body) }.getOrNull()
+            ?: return error(JSONObject.NULL, -32700, "Parse error")
+        if (!request.has("id")) return null
+        val id = request.get("id")
+        val params = request.optJSONObject("params") ?: JSONObject()
+        val result = when (request.optString("method")) {
+            "initialize" -> JSONObject()
+                .put("protocolVersion", params.optString("protocolVersion", "2025-03-26"))
+                .put("capabilities", JSONObject().put("tools", JSONObject()))
+                .put("serverInfo", JSONObject().put("name", "APEX SERVER").put("version", "1"))
+            "ping" -> JSONObject()
+            "tools/list" -> JSONObject().put("tools", JSONArray().put(tool()))
+            "tools/call" -> {
+                val args = params.optJSONObject("arguments") ?: JSONObject()
+                val method = args.optString("method", "GET").uppercase()
+                val path = args.optString("path")
+                var failed = false
+                val text = if (!allowed(method, path)) {
+                    failed = true
+                    "That request is not allowed."
+                } else {
+                    runCatching { call(method, path, args.optString("body")) }
+                        .getOrElse { failed = true; "Request failed: ${it.message}" }
+                }
+                JSONObject().put("isError", failed)
+                    .put("content", JSONArray().put(JSONObject().put("type", "text").put("text", text)))
+            }
+            else -> return error(id, -32601, "Method not found")
+        }
+        return JSONObject().put("jsonrpc", "2.0").put("id", id).put("result", result).toString()
+    }
+
+    private fun error(id: Any, code: Int, message: String) = JSONObject().put("jsonrpc", "2.0").put("id", id)
+        .put("error", JSONObject().put("code", code).put("message", message)).toString()
+
+    private fun tool(): JSONObject {
+        fun text(about: String) = JSONObject().put("type", "string").put("description", about)
+        return JSONObject().put("name", "apex_server").put("description", HELP)
+            .put("annotations", JSONObject().put("destructiveHint", true))
+            .put("inputSchema", JSONObject().put("type", "object")
+                .put("properties", JSONObject()
+                    .put("method", text("GET, POST or DELETE"))
+                    .put("path", text("Route starting with /api/"))
+                    .put("body", text("JSON body for POST")))
+                .put("required", JSONArray().put("method").put("path")))
+    }
+
+    fun request(port: Int, token: String, method: String, path: String, body: String): String {
+        val connection = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = method
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 120_000
+            connection.setRequestProperty("Authorization", "Bearer $token")
+            if (method == "POST") {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json")
+                connection.outputStream.use { it.write(body.toByteArray()) }
+            }
+            val status = connection.responseCode
+            val stream = if (status < 400) connection.inputStream else connection.errorStream
+            val buffer = CharArray(60_000)
+            var size = 0
+            stream?.reader()?.use { reader ->
+                while (size < buffer.size) {
+                    val count = reader.read(buffer, size, buffer.size - size)
+                    if (count < 0) break
+                    size += count
+                }
+            }
+            return "HTTP $status\n" + String(buffer, 0, size)
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+''')
+
+v=A+'admin/web/WebAdminServer.kt'
+sub(v,'''            // Public Endpoint: Login
+''','''            if (path.startsWith("/mcp/")) {
+                handleClaude(out, path, method, body)
+                return
+            }
+
+            // Public Endpoint: Login
+''')
+sub(v,'''    private fun handleUserAndSessionRoutes(''','''    private fun handleClaude(out: OutputStream, path: String, method: String, body: String) {
+        fun reply(code: Int, status: String, json: String) =
+            sendResponse(out, code, status, "application/json", json.toByteArray(Charsets.UTF_8))
+        val cfg = configProvider()
+        val key = ClaudeLink.key(cfg.password)
+        val given = path.removePrefix("/mcp/").toByteArray()
+        if (key == null || !java.security.MessageDigest.isEqual(given, key.toByteArray())) {
+            return reply(404, "Not Found", "{}")
+        }
+        if (method != "POST") return reply(405, "Method Not Allowed", "{}")
+        userRepository.ensureDefaultOwner(cfg.username, cfg.password)
+        val answer = ClaudeLink.handle(body) handler@{ verb, route, payload ->
+            val user = userRepository.authenticate(cfg.username, cfg.password) ?: return@handler "Panel login failed."
+            val session = security.createSession(user.id, user.username, user.role, "127.0.0.1")
+            try {
+                ClaudeLink.request(port, session.token, verb, route, payload)
+            } finally {
+                security.invalidateSession(session.token)
+            }
+        }
+        if (answer == null) reply(202, "Accepted", "") else reply(200, "OK", answer)
+    }
+
+    private fun handleUserAndSessionRoutes(''')
+
+r=A+'ui/screens/settings/RemoteAdminScreen.kt'
+s=open(r).read(); i=s.index('Text("Generate"'); mark='\n                    }\n'; j=s.index(mark,i)+len(mark)
+open(r,'w').write(s[:j]+'''                    FilledTonalButton(
+                        onClick = {
+                            val key = com.devwithzachary.mineserve.admin.web.ClaudeLink.key(passwordInput)
+                            if (key != null) {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Claude link", "/mcp/$key"))
+                            }
+                            val note = if (key == null) "Tap Generate first" else "Claude link copied. Keep it private."
+                            Toast.makeText(context, note, Toast.LENGTH_SHORT).show()
+                        },
+                        shape = ShapeDefaults.Small,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Copy Claude link")
+                    }
+'''+s[j:])
