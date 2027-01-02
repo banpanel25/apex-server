@@ -1,148 +1,76 @@
 import urllib.request
 
-# shortcut: builds on the earlier patch at a pinned commit; merge into one file when it next needs editing.
-exec(urllib.request.urlopen('https://raw.githubusercontent.com/banpanel25/apex-server/165b061c5edf2eb3cd885422ab10bfcb80a994bc/patch.py').read().decode())
+# shortcut: builds on the earlier patch at a pinned commit; merge into one file when the upstream pin moves.
+exec(urllib.request.urlopen('https://raw.githubusercontent.com/banpanel25/apex-server/a7c14cad925b58b1384ba8e6e648afe1c39d7513/patch.py').read().decode())
 
-D = A + 'ui/screens/detail/'
+# A full server backup wraps everything in a "<server id>/" folder: unwrap it on import and on Restore
+open(A + 'engine/BackupImport.kt', 'w').write(r'''package com.devwithzachary.mineserve.engine
 
-# Console: All / Warnings / Errors, search, pause and copy
-open(D + 'ConsoleFilter.kt', 'w').write(r'''package com.devwithzachary.mineserve.ui.screens.detail
+import java.io.File
+import java.io.IOException
 
-private val COLOUR_CODES = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]|\u00A7.")
-private val WARNING = Regex("\\bWARN(ING)?\\b")
-private val ERROR = Regex("\\b(ERROR|SEVERE|FATAL)\\b|Exception|^\\s+at |^Caused by")
-
-fun plainLog(line: String): String = COLOUR_CODES.replace(line, "")
-
-// level: 0 = all, 1 = warnings, 2 = errors
-fun filterLog(lines: List<String>, query: String, level: Int): List<String> = lines.filter {
-    val text = plainLog(it)
-    (level == 0 || (if (level == 1) WARNING else ERROR).containsMatchIn(text)) &&
-        text.contains(query.trim(), ignoreCase = true)
+/** Moves an unpacked backup into [serverDir], even when everything sits inside a wrapper folder. */
+internal fun moveBackupIntoServer(staging: File, serverDir: File, jarName: String, strict: Boolean) {
+    // Shallowest wins, so a server.properties inside a plugin folder is never mistaken for the server's
+    val root = staging.walkTopDown().maxDepth(4).filter { it.name == "server.properties" }
+        .minByOrNull { it.path.count { c -> c == File.separatorChar } }?.parentFile
+        ?: if (strict) throw IOException("This backup has no server.properties. Back up the whole server folder.")
+        else staging
+    // The new server keeps its own identity
+    File(root, "server_config.json").delete()
+    root.listFiles()?.forEach { entry ->
+        val target = File(serverDir, entry.name)
+        target.deleteRecursively()
+        if (!entry.renameTo(target)) throw IOException("Unable to move ${entry.name}")
+    }
+    if (jarName == "server.jar" && !File(serverDir, jarName).exists()) {
+        val jar = serverDir.listFiles()?.firstOrNull { it.extension == "jar" }
+        if (jar != null) jar.renameTo(File(serverDir, jarName))
+        else if (strict) throw IOException("No server jar in the backup.")
+    }
+    val props = File(serverDir, "server.properties")
+    if (props.exists()) props.writeText(props.readText().replace(Regex("(?m)^server-ip=.*$"), "server-ip="))
 }
 ''')
 
-c = D + 'ConsoleTab.kt'
-sub(c, 'import android.content.Context\n', '''import android.content.Context
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Text
-''')
-sub(c, '    var commandText by remember { mutableStateOf("") }\n', '''    var commandText by remember { mutableStateOf("") }
-    var query by remember { mutableStateOf("") }
-    var level by remember { mutableStateOf(0) }
-    var searching by remember { mutableStateOf(false) }
-    var paused by remember { mutableStateOf<List<String>?>(null) }
-''')
-sub(c, '''        ConsoleTerminalPane(
-            lines = logLines,''', r'''        val shownLines = filterLog(paused ?: logLines, query, level)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf("All", "Warnings", "Errors").forEachIndexed { index, label ->
-                FilterChip(selected = level == index, onClick = { level = index }, label = { Text(label) })
+m = A + 'engine/ServerSoftwareManager.kt'
+s = open(m).read()
+start = s.index('                if (isGzip) {\n')
+end = s.index('                return\n            }\n\n            if (!jarUrl.isNullOrEmpty())')
+s = s[:start] + '''                if (isGzip || isZip) {
+                    onProgress("Unpacking backup (can take minutes)...", 85)
+                    withContext(Dispatchers.IO) { importBackup(targetFile, serverDir, server.jarFileName, isGzip) }
+                }
+''' + s[end:]
+s = s[:s.index('    private fun importTarGz(')] + '''    private fun importBackup(source: File, serverDir: File, jarName: String, isGzip: Boolean) {
+        val archive = File(serverDir.parentFile, ".${serverDir.name}.archive")
+        val staging = File(serverDir.parentFile, ".${serverDir.name}.import")
+        try {
+            if (!source.renameTo(archive)) throw IOException("Unable to prepare the backup.")
+            staging.mkdirs()
+            if (isGzip) {
+                val tar = ProcessBuilder("tar", "-xzf", archive.path, "-C", staging.path)
+                    .redirectErrorStream(true).start()
+                val output = tar.inputStream.bufferedReader().readText()
+                if (tar.waitFor() != 0) throw IOException("Could not unpack backup: ${output.takeLast(300)}")
+            } else {
+                ServerRepository.extractZip(archive, staging).getOrThrow()
             }
-            FilterChip(
-                selected = searching,
-                onClick = { searching = !searching; query = "" },
-                label = { Text("Search") }
-            )
-            FilterChip(
-                selected = paused != null,
-                onClick = { paused = if (paused == null) logLines else null },
-                label = { Text(if (paused == null) "Pause" else "Resume") }
-            )
-            FilterChip(
-                selected = false,
-                onClick = {
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                    val text = shownLines.joinToString("\n") { plainLog(it) }
-                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Server console", text))
-                    android.widget.Toast.makeText(context, "Copied ${shownLines.size} lines", android.widget.Toast.LENGTH_SHORT).show()
-                },
-                label = { Text("Copy") }
-            )
+            moveBackupIntoServer(staging, serverDir, jarName, strict = isGzip)
+        } finally {
+            archive.delete()
+            staging.deleteRecursively()
         }
-        if (searching) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                singleLine = true,
-                placeholder = { Text("Search console") },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
-            )
-        }
-        ConsoleTerminalPane(
-            lines = shownLines,
-            emptyPlaceholder = if (logLines.isEmpty()) "Server output will appear here..." else "No matching lines",''')
-
-# Force Kill (with a confirmation) in the server menu
-sub(A + 'ui/MainViewModel.kt', '    fun sendCommand(serverId: String, command: String) {', '''    fun killServer(serverId: String) {
-        viewModelScope.launch { processManager.forceStopAndCleanup(serverId) }
     }
+}
+'''
+open(m, 'w').write(s)
 
-    fun sendCommand(serverId: String, command: String) {''')
-sub(A + 'MainActivity.kt', 'onStopServer = { viewModel.stopServer(server.id) },', '''onStopServer = { viewModel.stopServer(server.id) },
-                        onKillServer = { viewModel.killServer(server.id) },''')
-
-s = D + 'ServerDetailScreen.kt'
-sub(s, '    onStopServer: () -> Unit,\n', '    onStopServer: () -> Unit,\n    onKillServer: () -> Unit = {},\n')
-sub(s, '    var showOverflowMenu by remember { mutableStateOf(false) }\n', '''    var showOverflowMenu by remember { mutableStateOf(false) }
-    var confirmKill by remember { mutableStateOf(false) }
-    if (confirmKill) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { confirmKill = false },
-            title = { Text("Force kill?") },
-            text = { Text("Use this only when the server is frozen. Progress since the last save is lost.") },
-            confirmButton = {
-                androidx.compose.material3.TextButton(onClick = { confirmKill = false; onKillServer() }) { Text("Kill") }
-            },
-            dismissButton = {
-                androidx.compose.material3.TextButton(onClick = { confirmKill = false }) { Text("Cancel") }
-            }
-        )
-    }
-''')
-sub(s, '''                            HorizontalDivider(color = colorScheme.outlineVariant)
-                            DropdownMenuItem(''', '''                            if (isActive) {
-                                DropdownMenuItem(
-                                    text = { Text("Force Kill", color = colorScheme.error) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        confirmKill = true
-                                    }
-                                )
-                            }
-                            HorizontalDivider(color = colorScheme.outlineVariant)
-                            DropdownMenuItem(''')
-
-# Online dot pulses
-sub(s, 'package com.devwithzachary.mineserve.ui.screens.detail\n', '''package com.devwithzachary.mineserve.ui.screens.detail
-
-import androidx.compose.animation.core.*
-import androidx.compose.ui.graphics.graphicsLayer
-''')
-sub(s, '''                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)''', '''                            val pulse = if (status == ServerStatus.RUNNING) {
-                                rememberInfiniteTransition(label = "online").animateFloat(
-                                    initialValue = 0.3f,
-                                    targetValue = 1f,
-                                    animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-                                    label = "dot"
-                                )
-                            } else {
-                                null
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .graphicsLayer { alpha = pulse?.value ?: 1f }
-                                    .size(7.dp)''')
+r = A + 'repository/BackupRepository.kt'
+old = '''} else {
+                        rawName.removePrefix("/")
+                    }'''
+assert open(r).read().count(old) == 1
+sub(r, old, '''} else {
+                        rawName.removePrefix("/").removePrefix("${serverDir.name}/")
+                    }''')
