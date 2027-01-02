@@ -23,6 +23,15 @@ jobs:
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
+      - name: Use the fixed signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "Add the KEYSTORE_B64 secret first"; exit 1; }
+          for d in "$HOME/.android" "${XDG_CONFIG_HOME:-$HOME/.config}/.android"; do
+            mkdir -p "$d"
+            echo "$KEYSTORE_B64" | base64 -d -i > "$d/debug.keystore"
+          done
       - run: cd app-src && ./gradlew :app:assembleDebug --no-daemon
       - env:
           GH_TOKEN: ${{ github.token }}
